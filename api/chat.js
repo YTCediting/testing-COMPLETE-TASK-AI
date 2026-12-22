@@ -3,13 +3,13 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  const jsonError = (status, error, details) =>
+  const sendError = (status, error, details) =>
     res.status(status).json({
       error,
-      ...(details ? { details: String(details).slice(0, 2500) } : {})
+      ...(details ? { details: String(details).slice(0, 1800) } : {})
     });
 
-  const extractDataUrl = (value, fallbackMime) => {
+  const parseData = (value, fallbackMime) => {
     if (typeof value !== "string" || !value) return null;
     const match = value.match(/^data:([^;,]+)?;base64,([\s\S]+)$/i);
     if (match) {
@@ -24,13 +24,6 @@ export default async function handler(req, res) {
     };
   };
 
-  const getErrorMessage = (payload, raw) =>
-    payload?.error?.message ||
-    payload?.error?.details ||
-    payload?.message ||
-    raw ||
-    "Unknown Gemini error";
-
   try {
     const body = req.body || {};
     const message = String(body.message || "").trim();
@@ -39,48 +32,33 @@ export default async function handler(req, res) {
       : [];
 
     if (!message && attachments.length === 0) {
-      return jsonError(400, "Message or attachment is required.");
+      return sendError(400, "Message or attachment is required.");
     }
 
-    const geminiKey = process.env.GEMINI_API_KEY;
-    if (!geminiKey) {
-      return jsonError(500, "GEMINI_API_KEY is missing in the deployment environment.");
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return sendError(500, "GEMINI_API_KEY is missing in Vercel Environment Variables.");
     }
 
-    const selectedModel = String(
-      (String(body.model || "").startsWith("gemini-")
-        ? body.model
-        : process.env.GEMINI_MODEL || "gemini-3.8-flash")
-    ).trim();
-
-    // Gemini-only resilience: if the selected Gemini model is overloaded,
-    // retry it and then try another supported Gemini model.
-    const modelCandidates = [...new Set([
-      selectedModel,
-      selectedModel === "gemini-3.5-flash-lite"
-        ? "gemini-3.8-flash"
-        : "gemini-3.5-flash-lite"
-    ])];
-
-    const geminiParts = [];
-    const textFileParts = [];
-
-    if (message) geminiParts.push({ text: message });
-
+    // Lock the application to the model the user confirmed is working.
+    const model = "gemini-3.5-flash-lite";
+    const parts = [];
+    const textFiles = [];
     let usableAttachments = 0;
 
-    for (const attachment of attachments) {
-      if (!attachment) continue;
+    if (message) parts.push({ text: message });
 
-      const name = String(attachment.name || "file");
-      const type = String(attachment.type || "").toLowerCase();
-      const data = attachment.data;
+    for (const file of attachments) {
+      if (!file) continue;
+      const name = String(file.name || "file");
+      const type = String(file.type || "").toLowerCase();
+      const data = file.data;
 
       if (type.startsWith("image/") && typeof data === "string" && data) {
-        const parsed = extractDataUrl(data, type);
+        const parsed = parseData(data, type);
         if (parsed) {
           usableAttachments++;
-          geminiParts.push({
+          parts.push({
             inlineData: {
               mimeType: parsed.mimeType,
               data: parsed.data
@@ -95,10 +73,10 @@ export default async function handler(req, res) {
         typeof data === "string" &&
         data
       ) {
-        const parsed = extractDataUrl(data, "application/pdf");
+        const parsed = parseData(data, "application/pdf");
         if (parsed) {
           usableAttachments++;
-          geminiParts.push({
+          parts.push({
             inlineData: {
               mimeType: "application/pdf",
               data: parsed.data
@@ -108,130 +86,118 @@ export default async function handler(req, res) {
         continue;
       }
 
-      if (typeof attachment.text === "string" && attachment.text) {
+      if (typeof file.text === "string" && file.text) {
         usableAttachments++;
-        textFileParts.push(
-          `\n--- FILE: ${name} ---\n${attachment.text.slice(0, 200000)}\n--- END FILE: ${name} ---\n`
+        textFiles.push(
+          `\n--- FILE: ${name} ---\n${file.text.slice(0, 150000)}\n--- END FILE: ${name} ---\n`
         );
       }
     }
 
-    if (textFileParts.length) {
-      geminiParts.push({
-        text:
-          "The following text/code files are attached:\n" +
-          textFileParts.join("\n")
+    if (textFiles.length) {
+      parts.push({
+        text: "Attached text/code files:\n" + textFiles.join("\n")
       });
     }
 
-    if (usableAttachments === 0 && !message) {
-      return jsonError(
-        400,
-        "No readable attachment data was received. Please reattach the file and try again."
-      );
+    if (!message && usableAttachments === 0) {
+      return sendError(400, "No readable attachment data was received. Please reattach the file.");
     }
 
     const systemPrompt =
       "You are the AI assistant inside a Study/Tickets web app. " +
       "Answer clearly, accurately and helpfully. Use the user's language. " +
-      "When an image is attached, inspect it before answering. " +
-      "When a PDF is attached, read and analyze it before answering. " +
-      "Do not pretend to see or read information that is not present.";
+      "Inspect attached images and read attached PDFs before answering. " +
+      "Do not claim to see or read information that is not present.";
 
-    const retryableStatuses = [408, 429, 500, 502, 503, 504, 529];
-    let lastStatus = 502;
-    let lastDetails = "";
-
-    for (const model of modelCandidates) {
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          const upstream = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "x-goog-api-key": geminiKey
-              },
-              body: JSON.stringify({
-                systemInstruction: {
-                  parts: [{ text: systemPrompt }]
-                },
-                contents: [{
-                  role: "user",
-                  parts: geminiParts.length
-                    ? geminiParts
-                    : [{ text: "Please carefully analyze the attached file(s)." }]
-                }],
-                generationConfig: {
-                  maxOutputTokens: 4096
-                }
-              })
-            }
-          );
-
-          const raw = await upstream.text();
-          let data = {};
-          try {
-            data = raw ? JSON.parse(raw) : {};
-          } catch {
-            data = {};
-          }
-
-          if (upstream.ok) {
-            const output = (data?.candidates?.[0]?.content?.parts || [])
-              .map(part => part?.text || "")
-              .filter(Boolean)
-              .join("\n")
-              .trim();
-
-            if (output) {
-              return res.status(200).json({
-                output,
-                model: data?.modelVersion || model,
-                provider: "google"
-              });
-            }
-
-            lastStatus = 502;
-            lastDetails = "Gemini returned an empty response.";
-          } else {
-            lastStatus = upstream.status;
-            lastDetails = getErrorMessage(data, raw);
-          }
-
-          if (!retryableStatuses.includes(lastStatus)) {
-            return jsonError(
-              lastStatus,
-              `Gemini request failed (${lastStatus}).`,
-              lastDetails
-            );
-          }
-
-          if (attempt < 2) {
-            const retryAfter = Number(upstream.headers.get("retry-after"));
-            const delay = Number.isFinite(retryAfter) && retryAfter > 0
-              ? Math.min(retryAfter * 1000, 5000)
-              : 1200;
-            await new Promise(resolve => setTimeout(resolve, delay));
-          }
-        } catch (error) {
-          lastStatus = 502;
-          lastDetails = error?.message || "Network error while contacting Gemini.";
-          if (attempt < 2) {
-            await new Promise(resolve => setTimeout(resolve, 1200));
-          }
-        }
+    const requestBody = {
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{
+        role: "user",
+        parts: parts.length ? parts : [{ text: "Please analyze the attached file." }]
+      }],
+      generationConfig: {
+        maxOutputTokens: 2048,
+        temperature: 0.7
       }
+    };
+
+    let lastStatus = 502;
+    let lastMessage = "Unknown Gemini API error";
+
+    // One bounded request: avoid long retry chains that make the chat feel frozen.
+    for (let attempt = 1; attempt <= 1; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 20000);
+
+      try {
+        const response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey
+            },
+            body: JSON.stringify(requestBody),
+            signal: controller.signal
+          }
+        );
+
+        const raw = await response.text();
+        let data = {};
+        try {
+          data = raw ? JSON.parse(raw) : {};
+        } catch {
+          data = {};
+        }
+
+        if (response.ok) {
+          const output = (data?.candidates?.[0]?.content?.parts || [])
+            .map(part => part?.text || "")
+            .filter(Boolean)
+            .join("\n")
+            .trim();
+
+          if (output) {
+            return res.status(200).json({
+              output,
+              model,
+              provider: "google"
+            });
+          }
+
+          lastStatus = 502;
+          lastMessage = "Gemini returned an empty response.";
+        } else {
+          lastStatus = response.status;
+          lastMessage =
+            data?.error?.message ||
+            data?.error?.details ||
+            raw ||
+            "Gemini request failed.";
+        }
+
+        break;
+      } catch (error) {
+        lastStatus = error?.name === "AbortError" ? 504 : 502;
+        lastMessage = error?.name === "AbortError"
+          ? "Gemini request timed out after 20 seconds."
+          : (error?.message || "Network error while contacting Gemini.");
+        break;
+      } finally {
+        clearTimeout(timeout);
+      }
+
     }
 
-    return jsonError(
+    return sendError(
       lastStatus,
-      "Gemini is temporarily unavailable. Please try again in a moment.",
-      lastDetails
+      "Gemini Flash-Lite could not complete the request. Please try again.",
+      lastMessage
     );
   } catch (error) {
-    console.error("Gemini chat handler error:", error);
+    console.error("Gemini Flash-Lite handler error:", error);
     return res.status(500).json({
       error: error?.message || "Server error while contacting Gemini."
     });
