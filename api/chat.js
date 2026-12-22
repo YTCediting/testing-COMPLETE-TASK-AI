@@ -31,6 +31,16 @@ export default async function handler(req, res) {
       ? body.attachments.slice(0, 5)
       : [];
 
+    // Accept the previous conversation turns sent by the frontend.
+    // Gemini expects roles to be exactly "user" or "model".
+    const history = Array.isArray(body.history)
+      ? body.history.slice(-24).flatMap((item) => {
+          if (!item || (item.role !== "user" && item.role !== "model")) return [];
+          const text = typeof item.text === "string" ? item.text.trim().slice(0, 12000) : "";
+          return text ? [{ role: item.role, parts: [{ text }] }] : [];
+        })
+      : [];
+
     if (!message && attachments.length === 0) {
       return sendError(400, "Message or attachment is required.");
     }
@@ -112,10 +122,13 @@ export default async function handler(req, res) {
 
     const requestBody = {
       systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{
-        role: "user",
-        parts: parts.length ? parts : [{ text: "Please analyze the attached file." }]
-      }],
+      contents: [
+        ...history,
+        {
+          role: "user",
+          parts: parts.length ? parts : [{ text: "Please analyze the attached file." }]
+        }
+      ],
       generationConfig: {
         maxOutputTokens: 2048,
         temperature: 0.7
